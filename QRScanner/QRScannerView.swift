@@ -83,21 +83,20 @@ public class QRScannerView: UIView {
 
     public func startRunning() {
         guard isAuthorized() else { return }
-        guard !session.isRunning else { return }
-        videoDataOutputEnable = false
-        metadataOutputEnable = true
-        metadataQueue.async { [weak self] in
-            self?.session.startRunning()
-        }
+        // isRunning stays true while a stop is still queued.
+        guard !(isStartRequested && session.isRunning) else { return }
+        startSession()
     }
 
     public func stopRunning() {
-        guard session.isRunning else { return }
-        videoDataQueue.async { [weak self] in
-            self?.session.stopRunning()
-        }
+        isStartRequested = false
         metadataOutputEnable = false
         videoDataOutputEnable = false
+        // Captures the session, not self, so the stop survives the view's dealloc.
+        sessionQueue.async { [session] in
+            guard session.isRunning else { return }
+            session.stopRunning()
+        }
     }
 
     public func rescan() {
@@ -130,10 +129,11 @@ public class QRScannerView: UIView {
         setTorchActive(isOn: false)
         focusImageView.removeFromSuperview()
         qrCodeImageView.removeFromSuperview()
-        session.inputs.forEach { session.removeInput($0) }
-        session.outputs.forEach { session.removeOutput($0) }
-        removePreviewLayer()
         torchActiveObservation = nil
+        // Outputs stay attached until the queued teardown runs.
+        metadataOutput.setMetadataObjectsDelegate(nil, queue: nil)
+        videoDataOutput.setSampleBufferDelegate(nil, queue: nil)
+        tearDownSession()
     }
 
     // MARK: - Private
@@ -142,6 +142,8 @@ public class QRScannerView: UIView {
     private let metadataQueue = DispatchQueue(label: "metadata.session.qrreader.queue")
     private let videoDataQueue = DispatchQueue(label: "videoData.session.qrreader.queue")
     private let session = AVCaptureSession()
+    private let sessionQueue = DispatchQueue(label: "session.qrreader.queue")
+    private var isStartRequested = false
     private var previewLayer: AVCaptureVideoPreviewLayer?
     private var focusImageView = UIImageView()
     private var qrCodeImageView = UIImageView()
@@ -231,11 +233,32 @@ public class QRScannerView: UIView {
 
         // start running
         if authorizationStatus() == .notDetermined {
-            videoDataOutputEnable = false
-            metadataOutputEnable = true
-            metadataQueue.async { [weak self] in
-                self?.session.startRunning()
-            }
+            startSession()
+        }
+    }
+
+    private func startSession() {
+        isStartRequested = true
+        videoDataOutputEnable = false
+        metadataOutputEnable = true
+        sessionQueue.async { [session] in
+            guard !session.isRunning else { return }
+            session.startRunning()
+        }
+    }
+
+    private func tearDownSession() {
+        let previewLayer = self.previewLayer
+        previewLayer?.removeFromSuperlayer()
+        // Changing a running session blocks the caller, so keep it off the main thread.
+        sessionQueue.async { [session] in
+            session.stopRunning()
+            session.beginConfiguration()
+            session.inputs.forEach { session.removeInput($0) }
+            session.outputs.forEach { session.removeOutput($0) }
+            session.commitConfiguration()
+            // The layer is released on main, after the session has stopped.
+            DispatchQueue.main.async { _ = previewLayer }
         }
     }
 
@@ -266,10 +289,6 @@ public class QRScannerView: UIView {
         layer.addSublayer(previewLayer)
 
         self.previewLayer = previewLayer
-    }
-
-    private func removePreviewLayer() {
-        previewLayer?.removeFromSuperlayer()
     }
 
     private func moveImageViews(qrCode: String, corners: [CGPoint]) {
